@@ -137,7 +137,7 @@ ALLOW_UNKNOWN=0
 FN_MD5='calc_audit_datm_hourly=5466667c4395c2d3abad4ef8ec553fa2
 calc_audit_datm_monthly=9df05e7acf917a0b4af03b0590905928
 find_metadata_for_stream_all=eb76126bd810e581713d4b24f797f80b
-process_one_aud_stale_datm=d1ba1c65bf2d702119782215752b51d2'
+process_one_aud_stale_datm=1ef77bf8dcf2eaef5c315eef660d7ca9'
 
 usage() {
 	sed -n '2,/^# for POSIX sh/p' "$SCRIPT" | sed 's/^# \{0,1\}//' >&2
