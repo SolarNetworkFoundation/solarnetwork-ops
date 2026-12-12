@@ -26,13 +26,13 @@
  *   stream's accumulated row for today. A month whose days are queued here is queued again by
  *   their audits, as always.
  *
- * Each is reported as emptied, or as hours-left when hourly rows remain in it without datum: the
- * first whole UTC hour of a range that delete_datm() deletes from a local hour, in a time zone
- * offset from UTC by 30 or 45 minutes, is neither deleted nor marked stale, so it keeps the
- * aggregate of the datum deleted. The audits then count those hours, as they are stored, and
- * reset the rest: an hours-left day gets the hourly audit only when that would change it,
- * computed as the audit computes it. So once audited, a row is found again only with nothing to
- * queue: as hours-left, or as a day marked present with no io rows (present_left).
+ * Each is reported as emptied, or as hours-left when hourly rows remain in it without datum:
+ * until NET-550 (migrate-20261128.sql), in a time zone offset from UTC by 30 or 45 minutes,
+ * delete_datm() could leave the first whole UTC hour of a range neither deleted nor marked stale,
+ * so that hour kept the aggregate of the datum deleted. The audits then count those hours, as they
+ * are stored, and reset the rest: an hours-left day gets the hourly audit only when that would
+ * change it, computed as the audit computes it. So once audited, a row is found again only with
+ * nothing to queue: as hours-left, or as a day marked present with no io rows (present_left).
  *
  * These are found too, but left as they are, and reported:
  *
