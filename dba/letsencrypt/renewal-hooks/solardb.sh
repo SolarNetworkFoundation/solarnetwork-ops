@@ -24,7 +24,7 @@ for domain in $RENEWED_DOMAINS; do
 		if [ -d "${support_root}" ]; then
 			cp -a "$daemon_cert_root/$domain.fullchain" \
 				"$daemon_cert_root/$domain.key" \
-				"${support_root}/" 2>/dev/null
+				"${support_root}/"
+			service postgresql reload
 		fi
 done
-service postgresql reload >/dev/null
