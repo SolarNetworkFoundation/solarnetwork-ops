@@ -84,7 +84,9 @@
  * A chunk is left alone (skip_reason) when it is compressed, has no reorder
  * index, ended less than chunk_maint.min_age ago, is due to be moved by a
  * move_chunks job within chunk_maint.move_margin (that move reorders it), or is
- * smaller than chunk_maint.min_chunk_mb.
+ * smaller than chunk_maint.min_chunk_mb. A move_chunks job counts even while it
+ * is not scheduled, as it will move those chunks once it runs again: delete a
+ * job that is to move nothing more, and its chunks are maintained.
  *
  * A chunk that a move_chunks job (OPS-38) has moved out of its hypertable's
  * tablespace (moved), to solarwarm or, where there is one, solarcold, is
@@ -319,21 +321,22 @@ DROP VIEW IF EXISTS _timescaledb_solarnetwork.chunk_maint_storage;
  * decisions. It reads only the catalogs, the statistics and the size of each file.
  *
  * moved is true for a chunk whose heap is not in its hypertable's tablespace, as a move_chunks job
- * leaves one (in solarwarm or solarcold). move_due is when a move_chunks job will move the chunk to
- * another tablespace, reordering it as it does. analyzed_here is true when this script analyzed the
- * chunk since it was last rewritten.
+ * leaves one (in solarwarm or solarcold). move_due is when a move_chunks job, scheduled or not, is
+ * due to move the chunk to another tablespace, reordering it as it does. analyzed_here is true when
+ * this script analyzed the chunk since it was last rewritten.
  */
 CREATE VIEW _timescaledb_solarnetwork.chunk_maint_chunk AS
 WITH mv AS (
 	-- the move_chunks jobs (OPS-38): each moves the chunks older than lag (and, if it has a lag_max,
-	-- starting less than lag_max ago, as show_chunks(newer_than) does) to its destination tablespace
+	-- starting less than lag_max ago, as show_chunks(newer_than) does) to its destination tablespace.
+	-- A job that is not scheduled counts too: it is paused, and will move those chunks once it runs
+	-- again. A job that is to move nothing more is deleted.
 	SELECT to_regclass(j.config->>'hypertable') AS ht
 		, (j.config->>'lag')::INTERVAL AS lag
 		, (j.config->>'lag_max')::INTERVAL AS lag_max
 		, j.config->>'destination_tablespace' AS destination
 	FROM timescaledb_information.jobs j
 	WHERE j.proc_name = 'move_chunks'
-		AND j.scheduled
 		AND j.config ? 'hypertable'
 		AND j.config ? 'lag'
 )
