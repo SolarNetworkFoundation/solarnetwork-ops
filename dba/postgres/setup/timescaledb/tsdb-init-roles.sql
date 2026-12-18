@@ -1,3 +1,27 @@
+-- operations role
+CREATE ROLE solarops WITH
+  NOLOGIN
+  NOSUPERUSER
+  INHERIT
+  NOCREATEDB
+  NOCREATEROLE
+  NOREPLICATION
+  NOBYPASSRLS;
+
+-- operations admin role: what solarops can do, and read the server's activity, replication, settings
+-- and WAL archive status (pg_monitor), as the chunk maintenance views do
+-- (tsdb-init-hypertables-maintenance.sql)
+CREATE ROLE solarops_admin WITH
+  NOLOGIN
+  NOSUPERUSER
+  INHERIT
+  NOCREATEDB
+  NOCREATEROLE
+  NOREPLICATION
+  NOBYPASSRLS;
+GRANT solarops TO solarops_admin;
+GRANT pg_monitor TO solarops_admin;
+
 -- base read-only group
 CREATE ROLE solar WITH
   NOLOGIN

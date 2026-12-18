@@ -17,7 +17,8 @@
  *
  * It replaces the NET-112 and NET-124 chunk_index_maint support, which it drops.
  * It can be run again to update the objects; the chunk_maint_hypertable and
- * chunk_maint_log tables keep their rows.
+ * chunk_maint_log tables keep their rows. It grants the solarops and
+ * solarops_admin roles read access, where they exist (see the end of the file).
  *
  * Objects, all in the _timescaledb_solarnetwork schema:
  *
@@ -369,7 +370,14 @@ SELECT m.hypertable_schema
 	, COALESCE((
 		SELECT o.option_value::NUMERIC FROM pg_options_to_table(ix.reloptions) o WHERE o.option_name = 'fillfactor'
 		), 90) AS index_fillfactor
-	, s.correlation AS corr
+	-- as pg_stats.correlation: the first number of the correlation slot (stakind 3)
+	, CASE 3
+		WHEN s.stakind1 THEN s.stanumbers1[1]
+		WHEN s.stakind2 THEN s.stanumbers2[1]
+		WHEN s.stakind3 THEN s.stanumbers3[1]
+		WHEN s.stakind4 THEN s.stanumbers4[1]
+		WHEN s.stakind5 THEN s.stanumbers5[1]
+		END AS corr
 	, hw.data_width AS heap_data_width
 	, iw.data_width AS index_data_width
 	, iw.null_frac AS index_null_frac
@@ -413,29 +421,33 @@ LEFT JOIN _timescaledb_catalog.chunk_index ci ON ci.chunk_id = cat.id AND ci.hyp
 LEFT JOIN pg_catalog.pg_class ix ON ix.relnamespace = cn.oid AND ix.relname = ci.index_name
 LEFT JOIN pg_catalog.pg_index i ON i.indexrelid = ix.oid
 LEFT JOIN pg_catalog.pg_tablespace it ON it.oid = ix.reltablespace
-LEFT JOIN pg_catalog.pg_attribute la ON la.attrelid = c.oid AND la.attnum = i.indkey[0]
-LEFT JOIN pg_catalog.pg_stats s ON s.schemaname = ch.chunk_schema
-	AND s.tablename = ch.chunk_name
-	AND s.attname = la.attname
-	AND NOT s.inherited
+-- the statistics are read from pg_statistic, as this view's owner, and not from pg_stats, which
+-- shows a role only the columns it may select: so a role that may read this view but not the chunks
+-- (such as solarops) sees the same statistics as the script. Only the correlation, null fraction and
+-- width come out, not the column values pg_statistic holds.
+LEFT JOIN pg_catalog.pg_statistic s ON s.starelid = c.oid
+	AND s.staattnum = i.indkey[0]
+	AND NOT s.stainherit
 LEFT JOIN pg_catalog.pg_stat_user_tables st ON st.relid = c.oid
 -- the average width of a row's columns
 LEFT JOIN LATERAL (
-	SELECT sum((1 - hs.null_frac) * hs.avg_width) AS data_width
-	FROM pg_catalog.pg_stats hs
-	WHERE hs.schemaname = ch.chunk_schema AND hs.tablename = ch.chunk_name AND NOT hs.inherited
+	SELECT sum((1 - hs.stanullfrac) * hs.stawidth) AS data_width
+	FROM pg_catalog.pg_statistic hs
+	INNER JOIN pg_catalog.pg_attribute ha ON ha.attrelid = hs.starelid
+		AND ha.attnum = hs.staattnum
+		AND NOT ha.attisdropped
+	WHERE hs.starelid = c.oid AND NOT hs.stainherit
 ) hw ON TRUE
 -- the average width of a reorder index entry's columns
 LEFT JOIN LATERAL (
-	SELECT sum((1 - COALESCE(xs.null_frac, 0)) * xs.avg_width) AS data_width
-		, max(COALESCE(xs.null_frac, 0)) AS null_frac
-		, count(*) = count(xs.avg_width) AS has_stats
+	SELECT sum((1 - COALESCE(xs.stanullfrac, 0)) * xs.stawidth) AS data_width
+		, max(COALESCE(xs.stanullfrac, 0)) AS null_frac
+		, count(*) = count(xs.stawidth) AS has_stats
 	FROM generate_series(0, i.indnatts - 1) AS k(pos)
 	INNER JOIN pg_catalog.pg_attribute xa ON xa.attrelid = c.oid AND xa.attnum = i.indkey[k.pos]
-	LEFT JOIN pg_catalog.pg_stats xs ON xs.schemaname = ch.chunk_schema
-		AND xs.tablename = ch.chunk_name
-		AND xs.attname = xa.attname
-		AND NOT xs.inherited
+	LEFT JOIN pg_catalog.pg_statistic xs ON xs.starelid = c.oid
+		AND xs.staattnum = xa.attnum
+		AND NOT xs.stainherit
 ) iw ON TRUE
 LEFT JOIN LATERAL (
 	SELECT max(l.finished) FILTER (WHERE l.action IN ('reorder', 'cluster')) AS last_rewrite
@@ -887,5 +899,45 @@ COMMENT ON VIEW _timescaledb_solarnetwork.chunk_maint_storage IS
 REVOKE ALL ON FUNCTION _timescaledb_solarnetwork.chunk_maint_heap_free_pct(regclass) FROM PUBLIC;
 REVOKE ALL ON FUNCTION _timescaledb_solarnetwork.chunk_maint_log_start(regclass, TEXT, TEXT, TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION _timescaledb_solarnetwork.chunk_maint_log_finish(BIGINT, TEXT) FROM PUBLIC;
+
+-- Read-only access for the operations roles (tsdb-init-roles.sql), to watch the maintenance. It is
+-- granted here because this file drops and creates the views again each time it is run, which drops
+-- their grants. Where a role does not exist yet, create it and run this file again.
+--
+--   solarops         chunk_maint_log: what the script has done, and is doing (a task not finished)
+--   solarops_admin   all the tables and views, and the function chunk_maint_status calls, but not
+--                    the log functions
+--
+-- solarops_admin needs pg_monitor as well, which tsdb-init-roles.sql grants it, for the views to show
+-- it what the script sees: chunk_maint_preflight lists the WAL archive status directory and reads
+-- pg_stat_replication and pg_stat_activity, chunk_maint_storage reads data_directory, and
+-- chunk_maint_heap_free_pct() calls pgstattuple_approx(). Without it, chunk_maint_preflight and
+-- chunk_maint_storage fail, and chunk_maint_status falls back to the statistics' estimate of free
+-- space.
+DO $$
+BEGIN
+	IF EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'solarops') THEN
+		GRANT USAGE ON SCHEMA _timescaledb_solarnetwork TO solarops;
+		GRANT SELECT ON TABLE _timescaledb_solarnetwork.chunk_maint_log TO solarops;
+	ELSE
+		RAISE NOTICE 'Role solarops does not exist, so it was not granted access: create it, then run this file again.';
+	END IF;
+
+	IF EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'solarops_admin') THEN
+		GRANT USAGE ON SCHEMA _timescaledb_solarnetwork TO solarops_admin;
+		GRANT SELECT ON TABLE _timescaledb_solarnetwork.chunk_maint_hypertable
+			, _timescaledb_solarnetwork.chunk_maint_log
+			, _timescaledb_solarnetwork.chunk_maint_chunk
+			, _timescaledb_solarnetwork.chunk_maint_status
+			, _timescaledb_solarnetwork.chunk_maint_candidates
+			, _timescaledb_solarnetwork.chunk_maint_preflight
+			, _timescaledb_solarnetwork.chunk_maint_storage
+			TO solarops_admin;
+		GRANT EXECUTE ON FUNCTION _timescaledb_solarnetwork.chunk_maint_heap_free_pct(regclass) TO solarops_admin;
+	ELSE
+		RAISE NOTICE 'Role solarops_admin does not exist, so it was not granted access: create it, then run this file again.';
+	END IF;
+END
+$$;
 
 COMMIT;
