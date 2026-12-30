@@ -2,7 +2,7 @@ GRANT USAGE ON SCHEMA public TO solaroscp;
 GRANT USAGE ON SCHEMA solaroscp TO solaruser;
 GRANT USAGE ON SCHEMA solaroscp TO solarjobs;
 
-GRANT SELECT(user_id, node_id, archived) ON solaruser.user_node TO solaroscp;
+GRANT SELECT(user_id, node_id, private, archived) ON solaruser.user_node TO solaroscp;
 
 REVOKE ALL ON TABLE solaroscp.oscp_fp_token FROM solaroscp;
 REVOKE ALL ON TABLE solaroscp.oscp_fp_token FROM solaruser;

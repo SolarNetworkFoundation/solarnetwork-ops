@@ -4,7 +4,10 @@ GRANT USAGE ON SCHEMA solardin TO solarjobs;
 GRANT USAGE ON SCHEMA solardin TO solaruser;
 
 -- allow node ownership check
-GRANT SELECT(user_id, node_id, archived) ON solaruser.user_node TO solardin;
+GRANT SELECT(user_id, node_id, private, archived) ON solaruser.user_node TO solardin;
+
+-- allow checking the policy of the token a datum input endpoint was saved with; no token secrets
+GRANT SELECT(auth_token, user_id, status, token_type, jpolicy) ON solaruser.user_auth_token TO solardin;
 
 -- allow generating datum streams
 GRANT INSERT, UPDATE ON solardatm.da_datm_meta TO solardin;
