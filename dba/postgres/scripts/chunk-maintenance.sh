@@ -12,9 +12,11 @@
 # first; it explains how each chunk's needs are worked out. The tasks:
 #
 #   reorder   rewrite a chunk in index order with reorder_chunk(), where it is,
-#             then ANALYZE
+#             then VACUUM (FREEZE, ANALYZE)
 #   reindex   REINDEX INDEX CONCURRENTLY, when only the index is bloated
 #   analyze   ANALYZE a chunk whose statistics are out of date
+#   vacuum    VACUUM (FREEZE, ANALYZE) a chunk that an earlier run rewrote, when
+#             the VACUUM after that rewrite failed
 #
 # Without -y it only reports what it would do. It makes the same checks as a
 # real run, prints each task with its SQL, and exits with the same status, but
@@ -30,12 +32,14 @@
 #     timescale, a reorder policy or move_chunks job is running, WAL archiving
 #     is failing or behind, or a replica or replication slot is too far behind:
 #     the checks in the chunk_maint_preflight view.
-#  3. Takes the candidates in order: rewrites and reindexes, the newest chunk
-#     first and the chunks that move_chunks moved out of main storage last, then
-#     ANALYZE for the chunks whose statistics are furthest behind. It rewrites or
-#     reindexes at most one chunk in each tablespace chunks were moved to
-#     (solarwarm, and solarcold where there is one) a run, as the replica's
-#     storage for them is slow to write.
+#  3. Vacuums each chunk that an earlier run rewrote but could not vacuum
+#     (step 5), whatever the view says of it now. Then takes the candidates in
+#     order: rewrites and reindexes, the newest chunk first and the chunks that
+#     move_chunks moved out of main storage last, then ANALYZE for the chunks
+#     whose statistics are furthest behind. It rewrites or reindexes at most
+#     one chunk in each tablespace chunks were moved to (solarwarm, and
+#     solarcold where there is one) a run, as the replica's storage for them is
+#     slow to write.
 #  4. Before rewriting or reindexing a chunk:
 #     - if the chunk's statistics may be out of date, analyzes it and looks
 #       again;
@@ -55,14 +59,36 @@
 #       compression off counts the full size. Needs on one filesystem (or ZFS
 #       pool) are added up, and must leave -r percent of it free. If they would
 #       not, the run stops with "not enough space" (exit status 3).
-#  5. Rewrites the chunk and analyzes it, in one session with a lock_timeout
-#     (-l), so that it never waits long for a lock, nor holds up the queries
-#     queued behind it on the chunk. A task that times out on a lock is rolled
-#     back, and tried again another run.
+#  5. Rewrites the chunk, then runs VACUUM (FREEZE, ANALYZE) on it, in one
+#     session with a lock_timeout (-l), so that it never waits long for a lock,
+#     nor holds up the queries queued behind it on the chunk. A rewrite that
+#     times out on a lock is rolled back, and tried again another run.
+#
+#     The VACUUM is there because a rewrite leaves the chunk without a
+#     visibility map, and nothing vacuums a chunk that is no longer written to
+#     until autovacuum has to, to prevent wraparound, about
+#     autovacuum_freeze_max_age transactions later. That vacuum reads and
+#     writes the whole heap, on the primary and each replica, at a time of
+#     autovacuum's choosing; until then index-only scans of the chunk read the
+#     heap, and pgstattuple_approx() reads all of it. The VACUUM here does that
+#     work now: it reads the new heap and writes it once more, in place, to
+#     mark every page all-visible and frozen. The rewrite has frozen the rows
+#     already, so it writes little WAL: under 1% of the heap's size. It runs at
+#     full speed unless vacuum_cost_delay is set, in postgresql.conf or for the
+#     script alone, as with PGOPTIONS='-c vacuum_cost_delay=2ms'.
+#
+#     If the VACUUM fails, is cancelled, or times out on a lock, the rewrite
+#     stays, and the task is logged with an error that says so. The next run
+#     starts by vacuuming the chunk, as a vacuum task, and so does each run
+#     after it until one succeeds, or something else rewrites the chunk. A
+#     vacuum task is not counted against the budget either. A run that is
+#     killed, or loses the server, during a task cannot log how it ended: a
+#     rewrite it leaves without its VACUUM is not found again.
 #  6. Stops once its tasks reach the budget (-b). The first task always runs,
 #     and each later one only if it fits in what is left. A rewrite counts its
-#     heap and indexes, and an ANALYZE the pages it reads, except the ANALYZE
-#     after a rewrite, which is not counted.
+#     heap and indexes, and an ANALYZE the pages it reads. The VACUUM after a
+#     rewrite is not counted: it writes the heap again where it is, and needs
+#     no room for a new copy.
 #
 # Every task is logged in _timescaledb_solarnetwork.chunk_maint_log.
 #
@@ -110,7 +136,8 @@
 #        does not count
 #   130  interrupted by SIGINT, SIGTERM or SIGHUP: the run stops once the task
 #        in hand ends, and logs it. A Ctrl-C at a terminal reaches psql too,
-#        which cancels the statement running, so that task is rolled back.
+#        which cancels the statement running: a rewrite is rolled back, but
+#        one that had reached its VACUUM stays (step 5).
 #
 # Written for POSIX sh (FreeBSD sh, dash).
 
@@ -139,6 +166,11 @@ LOCK_DIR=${TMPDIR:-/tmp}/chunk-maintenance.lock
 LOCKED=0
 WORK=
 INTERRUPTED=0
+# run_sql prints this and a statement's number as the statement ends
+DONE_MARK=chunk_maint_done
+# how the logged error of a rewrite that stayed, without the VACUUM after it, starts: the next run
+# finds the chunk by it (no quotes, % or _ here, as it is matched with LIKE)
+KEPT_ERROR='rewritten, but the VACUUM after it failed'
 
 # pretty BYTES, as pg_size_pretty() would
 AWK_PRETTY='function pretty(b,    u, i) {
@@ -319,11 +351,14 @@ ask() {
 }
 
 # run_sql STATEMENT... - run each statement on its own, in one session after the session settings,
-# as reorder_chunk() and REINDEX CONCURRENTLY may not run in a transaction block
+# as reorder_chunk(), VACUUM and REINDEX CONCURRENTLY may not run in a transaction block. Prints
+# "$DONE_MARK N" as statement N ends, so that run_task can tell how far a session that failed got.
 run_sql() {
 	_n=$#
+	_i=0
 	for _s in "$@"; do
-		set -- "$@" -c "$_s"
+		_i=$((_i + 1))
+		set -- "$@" -c "$_s" -c "\\echo $DONE_MARK $_i"
 	done
 	shift "$_n"
 	"$PSQL" -X -q -w -A -t -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -c "$SESSION" "$@" </dev/null
@@ -539,6 +574,10 @@ drop_invalid_indexes() {
 # run_task ACTION REASON STATEMENT... - perform a task on the current chunk: log its start, run
 # its statements in one session, and log how it ended. Returns 1 if it failed or timed out on a
 # lock. In a dry run, only print the statements.
+#
+# Each statement commits on its own, so a rewrite stays if the VACUUM after it is what failed: the
+# task is then logged with an error that starts with $KEPT_ERROR, and the next run vacuums the
+# chunk (vacuum_kept). With that error the chunk does not count as rewritten by this script.
 run_task() {
 	_t_action=$1
 	_t_reason=$2
@@ -563,11 +602,37 @@ run_task() {
 	fi
 	_t_err=$(grep -E -v '^((NOTICE|INFO|DETAIL|HINT|LOCATION|CONTEXT|WARNING):|Cancel request sent)' "$WORK/task.err" \
 		| head -n 5 | tr '\n' ' ' | sed 's/ *$//')
-	log_finish "$_t_id" "${_t_err:-psql failed}" || exit 1
+	_t_err=${_t_err:-psql failed}
+	_t_kept=0
+	case $_t_action in
+		reorder | cluster)
+			if grep -q "^$DONE_MARK 1\$" "$WORK/task.out"; then
+				_t_kept=1
+			fi
+			;;
+	esac
+	if [ "$_t_kept" -eq 1 ]; then
+		log_finish "$_t_id" "$KEPT_ERROR: $_t_err" || exit 1
+		if grep -q '55P03' "$WORK/task.err"; then
+			note "    rewritten, but its VACUUM timed out waiting for a lock: $_t_err"
+		elif grep -q '57014' "$WORK/task.err"; then
+			note "    rewritten, but its VACUUM was cancelled: $_t_err"
+		else
+			note "    rewritten, but its VACUUM FAILED: $_t_err"
+			FAILED=$((FAILED + 1))
+		fi
+		note "    the next run vacuums it"
+		return 1
+	fi
+	log_finish "$_t_id" "$_t_err" || exit 1
 	if grep -q '55P03' "$WORK/task.err"; then
 		note "    timed out waiting for a lock, so left for another run: $_t_err"
 	elif grep -q '57014' "$WORK/task.err"; then
-		note "    cancelled, and rolled back: $_t_err"
+		if [ "$_t_action" = vacuum ]; then
+			note "    cancelled, so left for another run: $_t_err"
+		else
+			note "    cancelled, and rolled back: $_t_err"
+		fi
 	else
 		note "    FAILED: $_t_err"
 		FAILED=$((FAILED + 1))
@@ -601,6 +666,38 @@ recheck() {
 	c_action=$r_action c_reason=$r_reason c_stmt=$r_stmt c_astmt=$r_astmt c_hts=$r_hts c_its=$r_its
 	c_tts=$r_tts c_hneed=$r_hneed c_ineed=$r_ineed c_tneed=$r_tneed c_wneed=$r_wneed c_abytes=$r_abytes
 	return 0
+}
+
+# vacuum_kept - vacuum each chunk that an earlier run rewrote, when the VACUUM after the rewrite
+# failed (see run_task). A chunk is one when the last task of this script to rewrite the file it
+# has now, or to vacuum it, was such a rewrite; so not once a vacuum task succeeds, or anything
+# rewrites the chunk again. These are not candidates: the views know nothing of them, and a chunk
+# is vacuumed even if it is now one the views would leave alone.
+vacuum_kept() {
+	ask "SELECT k.chunk, k.hypertable_name, k.range_end::DATE, pg_size_pretty(k.heap_bytes)
+			, (f.finished AT TIME ZONE 'UTC')::DATE
+			, format('VACUUM (FREEZE, ANALYZE) %I.%I', k.chunk_schema, k.chunk_name)
+		FROM _timescaledb_solarnetwork.chunk_maint_chunk k
+		CROSS JOIN LATERAL (
+			SELECT l.finished, l.error
+			FROM _timescaledb_solarnetwork.chunk_maint_log l
+			WHERE l.chunk_schema = k.chunk_schema
+				AND l.chunk_name = k.chunk_name
+				AND l.relfilenode_after = k.relfilenode
+				AND l.finished IS NOT NULL
+				AND (l.error LIKE '$KEPT_ERROR%'
+					OR (l.error IS NULL AND l.action IN ('reorder', 'cluster', 'vacuum')))
+			ORDER BY l.id DESC
+			LIMIT 1
+		) f
+		WHERE f.error IS NOT NULL
+		ORDER BY k.range_end DESC, k.chunk_name" >"$WORK/kept" || exit 1
+	while IFS='|' read -r c_chunk c_ht c_end c_hsize c_when c_stmt <&3; do
+		interrupted
+		note "vacuum $c_chunk ($c_ht to $c_end, heap $c_hsize): rewritten on $c_when, but the VACUUM after it failed"
+		run_task vacuum "the VACUUM after its rewrite on $c_when failed" "$c_stmt"
+	done 3<"$WORK/kept"
+	interrupted
 }
 
 # do_task - perform the current candidate
@@ -639,9 +736,14 @@ do_task() {
 		USED=$((USED + c_ineed))
 		run_task reindex "$c_reason" "$c_stmt"
 	else
-		# the ANALYZE after the rewrite is not counted: it only reads the chunk just written
+		# after the rewrite, the view's ANALYZE of the chunk as a VACUUM that analyzes too (step 5)
+		case $c_astmt in
+			'ANALYZE '?*) c_vstmt="VACUUM (FREEZE, ANALYZE) ${c_astmt#ANALYZE }" ;;
+			*) die "cannot make the VACUUM of $c_chunk from: $c_astmt" ;;
+		esac
+		# the VACUUM is not counted: it writes the heap again where it is, not a new copy
 		USED=$((USED + c_hneed + c_ineed))
-		run_task "$c_action" "$c_reason" "$c_stmt" "$c_astmt"
+		run_task "$c_action" "$c_reason" "$c_stmt" "$c_vstmt"
 	fi
 }
 
@@ -706,6 +808,16 @@ done <"$WORK/preflight"
 
 ask "SELECT name, path FROM _timescaledb_solarnetwork.chunk_maint_storage" >"$WORK/storage" || exit 1
 
+USED=0
+TASKS=0
+LATER=0
+FAILED=0
+MOVED_DONE=
+
+# step 3, first: the chunks an earlier run rewrote but could not vacuum. Before the candidates are
+# read, as a chunk that is vacuumed and analyzed here may no longer be one.
+vacuum_kept
+
 ask "SELECT priority, chunk, hypertable_name, range_end::DATE, moved, action, reason, analyze_first
 		, stmt, analyze_stmt, heap_tablespace, index_tablespace, temp_tablespace
 		, heap_need, index_need, temp_need, wal_need, analyze_bytes, cost
@@ -714,22 +826,20 @@ ask "SELECT priority, chunk, hypertable_name, range_end::DATE, moved, action, re
 	ORDER BY priority" >"$WORK/candidates" || exit 1
 
 if [ ! -s "$WORK/candidates" ]; then
-	note "finished: no chunk needs anything"
-	exit 0
+	if [ "$TASKS" -eq 0 ]; then
+		note "finished: no chunk needs anything"
+		exit 0
+	fi
+else
+	note "$(awk -F '|' '{ n[$6]++; t++ } END {
+		s = "work to do on " t (t == 1 ? " chunk:" : " chunks:")
+		split("reorder cluster reindex analyze", a, " ")
+		for (i = 1; i <= 4; i++) if (a[i] in n) { s = s sep " " n[a[i]] " " a[i]; sep = "," }
+		print s
+	}' "$WORK/candidates")"
 fi
-note "$(awk -F '|' '{ n[$6]++; t++ } END {
-	s = "work to do on " t (t == 1 ? " chunk:" : " chunks:")
-	split("reorder cluster reindex analyze", a, " ")
-	for (i = 1; i <= 4; i++) if (a[i] in n) { s = s sep " " n[a[i]] " " a[i]; sep = "," }
-	print s
-}' "$WORK/candidates")"
 
 # steps 3 to 6: the candidates, in order
-USED=0
-TASKS=0
-LATER=0
-FAILED=0
-MOVED_DONE=
 while IFS='|' read -r c_prio c_chunk c_ht c_end c_moved c_action c_reason c_afirst c_stmt c_astmt \
 	c_hts c_its c_tts c_hneed c_ineed c_tneed c_wneed c_abytes c_cost c_hsize c_isize <&3; do
 	interrupted
