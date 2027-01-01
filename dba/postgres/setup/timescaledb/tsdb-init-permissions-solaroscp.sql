@@ -6,6 +6,7 @@ GRANT SELECT(user_id, node_id, private, archived) ON solaruser.user_node TO sola
 
 REVOKE ALL ON TABLE solaroscp.oscp_fp_token FROM solaroscp;
 REVOKE ALL ON TABLE solaroscp.oscp_fp_token FROM solaruser;
+GRANT SELECT(user_id, id), DELETE ON TABLE solaroscp.oscp_fp_token TO solaruser;
 
 REVOKE ALL ON TABLE solaroscp.oscp_cp_token FROM solaroscp;
 REVOKE ALL ON TABLE solaroscp.oscp_cp_token FROM solaruser;
