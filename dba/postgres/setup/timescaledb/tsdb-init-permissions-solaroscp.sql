@@ -10,10 +10,12 @@ REVOKE ALL ON TABLE solaroscp.oscp_fp_token FROM solaruser;
 REVOKE ALL ON TABLE solaroscp.oscp_cp_token FROM solaroscp;
 REVOKE ALL ON TABLE solaroscp.oscp_cp_token FROM solaruser;
 GRANT SELECT ON TABLE solaroscp.oscp_cp_token TO solaroscp;
+GRANT SELECT(user_id, id), DELETE ON TABLE solaroscp.oscp_cp_token TO solaruser;
 
 REVOKE ALL ON TABLE solaroscp.oscp_co_token FROM solaroscp;
 REVOKE ALL ON TABLE solaroscp.oscp_co_token FROM solaruser;
 GRANT SELECT ON TABLE solaroscp.oscp_co_token TO solaroscp;
+GRANT SELECT(user_id, id), DELETE ON TABLE solaroscp.oscp_co_token TO solaruser;
 
 REVOKE ALL ON FUNCTION solaroscp.create_fp_token FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION solaroscp.create_fp_token TO solaroscp;
